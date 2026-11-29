@@ -1,12 +1,17 @@
 // ==UserScript==
 // @name         美国运通电子结单批量下载
 // @namespace    chase.amex-estatement-downloader
-// @version      0.1.1
-// @description  在美国运通（American Express）「PDF 月结单」页面批量串行下载 PDF 结单，支持自动展开过往月结单全量下载、一键下载最新结单，并按卡片与日期自动命名。
+// @version      0.2.0
+// @description  在美国运通（American Express）「PDF 月结单」页面批量串行下载 PDF 结单，支持自动展开过往月结单全量下载、一键下载最新结单、登录后直达 PDF 结单页，以及关联个人账单站自动标重只勾选未上传。
 // @license      MIT
 // @match        https://global.americanexpress.com/*
 // @run-at       document-idle
-// @grant        none
+// @grant        GM_xmlhttpRequest
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @grant        GM_registerMenuCommand
+// @grant        unsafeWindow
+// @connect      *
 // @homepageURL  https://github.com/chasezhang1999/amex-estatement-downloader
 // @supportURL   https://github.com/chasezhang1999/amex-estatement-downloader/issues
 // @updateURL    https://raw.githubusercontent.com/chasezhang1999/amex-estatement-downloader/main/amex-estatement-downloader.user.js
@@ -22,6 +27,10 @@
   const MAX_CONSECUTIVE_ERRORS = 2;
   const STYLE_ID = 'amex-dl-style';
   const BAR_ID = 'amex-dl-bar';
+  const FLOAT_ID = 'amex-dl-float';
+  const STORAGE_AUTO_JUMP = 'amex_dl_auto_jump';
+  const SESSION_AUTO_JUMPED = 'amex_dl_auto_jumped';
+  const GM_CARDS_SITE_URL = 'cardsSiteUrl';
 
   const EN_MONTHS = {
     jan: '01', january: '01',
@@ -139,6 +148,53 @@
     return /\/documents\/statements\//i.test(String(url)) || /statement.*\.pdf/i.test(String(url));
   }
 
+  function extractLast4Digits(text) {
+    const matches = String(text || '').match(/\d{4,}/g);
+    if (!matches || matches.length === 0) return '';
+    return matches[matches.length - 1].slice(-4);
+  }
+
+  function normalizeCardsSiteUrl(raw) {
+    const trimmed = String(raw || '').trim();
+    if (!trimmed) return '';
+    const withProto = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+    try {
+      const u = new URL(withProto);
+      if (u.protocol !== 'https:' && u.protocol !== 'http:') return '';
+      return u.origin;
+    } catch (_) {
+      return '';
+    }
+  }
+
+  function buildUploadedIndex(statementsObj) {
+    const exactKeys = new Set();
+    const ymKeys = new Set();
+    let count = 0;
+    for (const st of Object.values(statementsObj || {})) {
+      if (!st || st.x) continue;
+      const digits = extractLast4Digits(st.digits);
+      const dm = String(st.statementDate || '').match(/(20\d{2}-\d{2})(?:-(\d{2}))?/);
+      if (!digits || !dm) continue;
+      const ym = dm[1];
+      ymKeys.add(`${digits}|${ym}`);
+      if (dm[2]) exactKeys.add(`${digits}|${ym}-${dm[2]}`);
+      count++;
+    }
+    return { exactKeys, ymKeys, count };
+  }
+
+  function isUploadedInIndex(index, cardLabel, dateStr) {
+    if (!index || index.count === 0) return false;
+    const digits = extractLast4Digits(cardLabel);
+    if (!digits) return false;
+    const m = String(dateStr || '').match(/(20\d{2}-\d{2})(?:-(\d{2}))?/);
+    if (!m) return false;
+    const ym = m[1];
+    if (m[2] && index.exactKeys.has(`${digits}|${ym}-${m[2]}`)) return true;
+    return index.ymKeys.has(`${digits}|${ym}`);
+  }
+
   // Export pure helpers for Node.js unit tests without affecting browser runtime.
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = {
@@ -150,8 +206,61 @@
       createFilenameAllocator,
       isPdfBuffer,
       isStatementDownloadUrl,
+      extractLast4Digits,
+      normalizeCardsSiteUrl,
+      buildUploadedIndex,
+      isUploadedInIndex,
     };
     return;
+  }
+
+  const pageWin = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
+
+  function gmGet(key, fallback = '') {
+    try {
+      return typeof GM_getValue === 'function' ? GM_getValue(key, fallback) : fallback;
+    } catch (_) {
+      return fallback;
+    }
+  }
+
+  function gmSet(key, value) {
+    try {
+      if (typeof GM_setValue === 'function') GM_setValue(key, value);
+    } catch (_) {}
+  }
+
+  function fetchCardsUploadedIndex(siteUrl) {
+    return new Promise((resolve) => {
+      if (!siteUrl || typeof GM_xmlhttpRequest !== 'function') {
+        resolve({ ok: false, reason: 'unconfigured' });
+        return;
+      }
+      GM_xmlhttpRequest({
+        method: 'GET',
+        url: `${siteUrl}/api/state`,
+        anonymous: false,
+        timeout: 10000,
+        onload(res) {
+          if (res.status === 401 || res.status === 403) {
+            resolve({ ok: false, authRequired: true });
+            return;
+          }
+          if (res.status < 200 || res.status >= 300) {
+            resolve({ ok: false, reason: `HTTP ${res.status}` });
+            return;
+          }
+          try {
+            const parsed = JSON.parse(res.responseText);
+            resolve({ ok: true, index: buildUploadedIndex(parsed?.data?.statements || {}) });
+          } catch (_) {
+            resolve({ ok: false, reason: '解析失败' });
+          }
+        },
+        onerror() { resolve({ ok: false, reason: '连接失败' }); },
+        ontimeout() { resolve({ ok: false, reason: '超时' }); },
+      });
+    });
   }
 
   // ---------------------------------------------------------------------------
@@ -159,16 +268,16 @@
   // our batch downloader is actively downloading a row.
   // ---------------------------------------------------------------------------
   const runtime = {
-    origAnchorClick: HTMLAnchorElement.prototype.click,
-    origWindowOpen: window.open.bind(window),
+    origAnchorClick: pageWin.HTMLAnchorElement.prototype.click,
+    origWindowOpen: pageWin.open.bind(pageWin),
     activeCapture: null,
   };
 
   function installRuntimeHooks() {
-    if (window.__amexDlHooksInstalled) return;
-    window.__amexDlHooksInstalled = true;
+    if (pageWin.__amexDlHooksInstalled) return;
+    pageWin.__amexDlHooksInstalled = true;
 
-    HTMLAnchorElement.prototype.click = function () {
+    pageWin.HTMLAnchorElement.prototype.click = function () {
       if (runtime.activeCapture && isStatementDownloadUrl(this.href)) {
         runtime.activeCapture.resolve({ url: this.href, anchor: this });
         return;
@@ -176,12 +285,12 @@
       return runtime.origAnchorClick.apply(this, arguments);
     };
 
-    window.open = function (url) {
+    pageWin.open = function (url) {
       if (runtime.activeCapture && isStatementDownloadUrl(url)) {
         runtime.activeCapture.resolve({ url: String(url), anchor: null });
         return { closed: true, focus() {}, close() {} };
       }
-      return runtime.origWindowOpen.apply(window, arguments);
+      return runtime.origWindowOpen.apply(pageWin, arguments);
     };
   }
 
@@ -320,7 +429,7 @@
 
     let res;
     try {
-      res = await fetch(url, {
+      res = await pageWin.fetch(url, {
         method: 'GET',
         credentials: 'include',
         signal,
@@ -456,9 +565,176 @@
       }
       .amex-dl-tag.is-loading { color: #666; }
       .amex-dl-tag.is-ok { color: #157347; }
+      .amex-dl-tag.is-uploaded { color: #0f766e; }
       .amex-dl-tag.is-err { color: #b42318; }
+      #${BAR_ID} .amex-dl-link.is-warn {
+        border-color: #d97706;
+        color: #b45309;
+      }
+      #${BAR_ID} .amex-dl-opt {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        color: #555;
+        cursor: pointer;
+        user-select: none;
+        white-space: nowrap;
+      }
+      #${BAR_ID} .amex-dl-opt input {
+        margin: 0;
+        cursor: pointer;
+        accent-color: #006fcf;
+      }
+      #${FLOAT_ID} {
+        position: fixed;
+        right: 20px;
+        bottom: 20px;
+        z-index: 9999;
+        display: flex;
+        align-items: center;
+        padding: 4px 6px;
+        background: #fff;
+        border: 1px solid #d9dfe5;
+        border-radius: 999px;
+        box-shadow: 0 2px 10px rgba(0, 0, 0, 0.14);
+        font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", Arial, sans-serif;
+      }
+      #${FLOAT_ID} button {
+        appearance: none;
+        border: 1px solid #006fcf;
+        background: #006fcf;
+        color: #fff;
+        font-size: 12px;
+        font-weight: 500;
+        padding: 4px 10px;
+        border-radius: 999px;
+        cursor: pointer;
+        white-space: nowrap;
+      }
+      #${FLOAT_ID} button:hover {
+        background: #0059a8;
+        border-color: #0059a8;
+      }
     `;
-    document.head.appendChild(style);
+    (document.head || document.documentElement).appendChild(style);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Post-login auto-navigation to PDF Statements page
+  // ---------------------------------------------------------------------------
+  let autoJumpInFlight = false;
+  let floatShortcutEl = null;
+
+  function isAutoJumpEnabled() {
+    try {
+      return localStorage.getItem(STORAGE_AUTO_JUMP) !== '0';
+    } catch (_) {
+      return true;
+    }
+  }
+
+  function setAutoJumpEnabled(val) {
+    try {
+      localStorage.setItem(STORAGE_AUTO_JUMP, val ? '1' : '0');
+    } catch (_) {}
+    if (ui?.autoJumpCb) ui.autoJumpCb.checked = val;
+  }
+
+  function isOnLoginPage() {
+    if (/\/(login|logon)\b/i.test(location.pathname)) return true;
+    return Boolean(document.querySelector('#eliloPassword, #eliloUserID, input[type="password"]'));
+  }
+
+  function isLoggedInShellVisible() {
+    if (isOnLoginPage()) return false;
+    const switcher = [...document.querySelectorAll('button[class*="accountSwitcher__togglerButton"]')].find(
+      (el) => el.offsetParent !== null
+    );
+    if (switcher) return true;
+    const stmtLink = document.querySelector('a[href*="/activity/statements"]');
+    if (stmtLink) return true;
+    return Boolean(
+      document.querySelector('a[href*="logout" i], button[data-testid*="logout" i], a[data-testid*="logout" i]')
+    );
+  }
+
+  async function goToStatementsPage() {
+    if (isOnStatementsPage()) return true;
+    const links = [...document.querySelectorAll('a[href*="/activity/statements"]')];
+    const visibleLink = links.find((a) => a.offsetParent !== null);
+    if (visibleLink) {
+      visibleLink.click();
+      for (let i = 0; i < 8; i++) {
+        await new Promise((r) => setTimeout(r, 100));
+        if (isOnStatementsPage()) return true;
+      }
+    }
+    const withKey = links.find((a) => /account_key=/i.test(a.href)) || links[0];
+    if (withKey?.href) {
+      pageWin.location.assign(withKey.href);
+      return true;
+    }
+    const sp = new URLSearchParams(location.search);
+    const ak = sp.get('account_key');
+    const target = ak
+      ? `/activity/statements?account_key=${encodeURIComponent(ak)}`
+      : '/activity/statements';
+    pageWin.location.assign(target);
+    return true;
+  }
+
+  function syncQuickShortcut() {
+    if (isOnLoginPage()) {
+      try {
+        sessionStorage.removeItem(SESSION_AUTO_JUMPED);
+      } catch (_) {}
+      if (floatShortcutEl?.isConnected) floatShortcutEl.remove();
+      return;
+    }
+
+    if (isOnStatementsPage() || !isLoggedInShellVisible()) {
+      if (floatShortcutEl?.isConnected) floatShortcutEl.remove();
+      return;
+    }
+
+    injectStyles();
+    if (!floatShortcutEl) {
+      floatShortcutEl = document.createElement('div');
+      floatShortcutEl.id = FLOAT_ID;
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.textContent = '直达 PDF 结单';
+      btn.addEventListener('click', async () => {
+        btn.disabled = true;
+        btn.textContent = '跳转中…';
+        try {
+          await goToStatementsPage();
+        } finally {
+          btn.disabled = false;
+          btn.textContent = '直达 PDF 结单';
+        }
+      });
+      floatShortcutEl.append(btn);
+    }
+    if (!floatShortcutEl.isConnected && document.body) {
+      document.body.appendChild(floatShortcutEl);
+    }
+
+    if (isAutoJumpEnabled() && !autoJumpInFlight) {
+      let alreadyJumped = false;
+      try {
+        alreadyJumped = sessionStorage.getItem(SESSION_AUTO_JUMPED) === '1';
+      } catch (_) {}
+      if (!alreadyJumped) {
+        autoJumpInFlight = true;
+        try {
+          sessionStorage.setItem(SESSION_AUTO_JUMPED, '1');
+        } catch (_) {}
+        goToStatementsPage().finally(() => {
+          autoJumpInFlight = false;
+        });
+      }
+    }
   }
 
   function isOnStatementsPage() {
@@ -542,6 +818,101 @@
   let activeTask = null; // 'selected' | 'all' | 'latest' | null
   let abortController = null;
   let ui = null;
+  let uploadedIndex = null;
+  let cardsSyncState = 'idle'; // 'idle' | 'syncing' | 'ok' | 'auth' | 'error'
+  let cardsInitialSyncDone = false;
+
+  function updateCardsButton() {
+    if (!ui?.btnCards) return;
+    const siteUrl = normalizeCardsSiteUrl(gmGet(GM_CARDS_SITE_URL, ''));
+    ui.btnCards.classList.remove('is-warn');
+    if (!siteUrl) {
+      ui.btnCards.textContent = '关联账单站';
+      ui.btnCards.title = '配置个人账单站地址，自动标出已入库结单并只勾选未上传项';
+      return;
+    }
+    if (cardsSyncState === 'syncing') {
+      ui.btnCards.textContent = '同步中…';
+      ui.btnCards.title = `正在读取 ${siteUrl}`;
+    } else if (cardsSyncState === 'auth') {
+      ui.btnCards.textContent = '账单站未登录';
+      ui.btnCards.classList.add('is-warn');
+      ui.btnCards.title = `点击打开 ${siteUrl} 登录后再回来点同步（按住 Option/Alt 点击修改地址）`;
+    } else if (cardsSyncState === 'error') {
+      ui.btnCards.textContent = '账单站重试';
+      ui.btnCards.classList.add('is-warn');
+      ui.btnCards.title = `读取 ${siteUrl} 失败，点击重试（按住 Option/Alt 点击修改地址）`;
+    } else {
+      const matched = readStatementItems().filter((it) => it.tr.dataset.amexDlUploaded === '1').length;
+      ui.btnCards.textContent = matched > 0 ? `已入库 ${matched} ↻` : '账单站 ↻';
+      ui.btnCards.title = `已关联 ${siteUrl}（点击刷新；按住 Option/Alt 点击修改地址）`;
+    }
+  }
+
+  async function syncCardsSite() {
+    const siteUrl = normalizeCardsSiteUrl(gmGet(GM_CARDS_SITE_URL, ''));
+    if (!siteUrl) {
+      uploadedIndex = null;
+      cardsSyncState = 'idle';
+      updateCardsButton();
+      return;
+    }
+    cardsSyncState = 'syncing';
+    updateCardsButton();
+    const res = await fetchCardsUploadedIndex(siteUrl);
+    if (res.ok) {
+      uploadedIndex = res.index;
+      cardsSyncState = 'ok';
+      for (const it of readStatementItems()) {
+        delete it.tr.dataset.amexDlUploadApplied;
+      }
+      decorateRows();
+      syncUI();
+    } else if (res.authRequired) {
+      uploadedIndex = null;
+      cardsSyncState = 'auth';
+      updateCardsButton();
+    } else {
+      uploadedIndex = null;
+      cardsSyncState = 'error';
+      updateCardsButton();
+    }
+  }
+
+  function promptConfigureCardsSite() {
+    const current = gmGet(GM_CARDS_SITE_URL, '');
+    const input = pageWin.prompt('输入你的账单站地址（如 https://cards.example.com），留空清除关联：', current);
+    if (input === null) return;
+    const normalized = normalizeCardsSiteUrl(input);
+    if (input.trim() && !normalized) {
+      if (ui) {
+        ui.statusText.className = 'amex-dl-status is-error';
+        ui.statusText.textContent = '网址格式无效';
+      }
+      return;
+    }
+    gmSet(GM_CARDS_SITE_URL, normalized);
+    if (!normalized) {
+      uploadedIndex = null;
+      cardsSyncState = 'idle';
+      for (const it of readStatementItems()) {
+        if (it.tr.dataset.amexDlUploaded === '1') {
+          it.tr.dataset.amexDlUploaded = '0';
+          delete it.tr.dataset.amexDlUploadApplied;
+          if (it.checkbox) it.checkbox.checked = true;
+          if (it.statusEl?.classList.contains('is-uploaded')) setRowStatus(it, '', '');
+        }
+      }
+      updateCardsButton();
+      syncUI();
+      return;
+    }
+    syncCardsSite();
+  }
+
+  if (typeof GM_registerMenuCommand === 'function') {
+    GM_registerMenuCommand('设置账单站地址', promptConfigureCardsSite);
+  }
 
   function buildToolbar() {
     injectStyles();
@@ -579,6 +950,22 @@
     btnRetry.textContent = '仅选失败项';
     btnRetry.style.display = 'none';
 
+    const sep2 = document.createElement('span');
+    sep2.className = 'amex-dl-sep';
+
+    const btnCards = document.createElement('button');
+    btnCards.type = 'button';
+    btnCards.className = 'amex-dl-link';
+
+    const autoJumpLabel = document.createElement('label');
+    autoJumpLabel.className = 'amex-dl-opt';
+    autoJumpLabel.title = '每次登录美国运通后自动跳至 PDF 月结单页（单次会话仅自动跳一次）';
+    const autoJumpCb = document.createElement('input');
+    autoJumpCb.type = 'checkbox';
+    autoJumpCb.checked = isAutoJumpEnabled();
+    autoJumpCb.addEventListener('change', () => setAutoJumpEnabled(autoJumpCb.checked));
+    autoJumpLabel.append(autoJumpCb, document.createTextNode('登录后直达'));
+
     const statusText = document.createElement('span');
     statusText.className = 'amex-dl-status';
 
@@ -590,6 +977,9 @@
       btnAll,
       btnNone,
       btnRetry,
+      sep2,
+      btnCards,
+      autoJumpLabel,
       statusText
     );
 
@@ -607,9 +997,24 @@
       btnAll,
       btnNone,
       btnRetry,
+      btnCards,
+      autoJumpCb,
       statusText,
       actionButtons,
     };
+
+    btnCards.addEventListener('click', (e) => {
+      const siteUrl = normalizeCardsSiteUrl(gmGet(GM_CARDS_SITE_URL, ''));
+      if (!siteUrl || e.altKey) {
+        promptConfigureCardsSite();
+        return;
+      }
+      if (cardsSyncState === 'auth') {
+        pageWin.open(`${siteUrl}/`, '_blank');
+        return;
+      }
+      syncCardsSite();
+    });
 
     btnAll.addEventListener('click', () => {
       for (const it of readStatementItems()) {
@@ -646,6 +1051,9 @@
 
     for (const it of items) {
       const filename = alloc(prefix, it.dateStr);
+      const itemKey = `${prefix}|${it.dateStr}`;
+      const isReusedNode = Boolean(it.tr.dataset.amexDlItemKey && it.tr.dataset.amexDlItemKey !== itemKey);
+      it.tr.dataset.amexDlItemKey = itemKey;
       it.tr.dataset.amexDlFilename = filename;
 
       if (!it.checkbox) {
@@ -659,14 +1067,47 @@
         it.dateTd.prepend(cb);
       } else {
         it.checkbox.title = filename;
+        if (isReusedNode) it.checkbox.checked = true;
       }
 
       if (!it.statusEl) {
         const tag = document.createElement('span');
         tag.className = 'amex-dl-tag';
         it.dateTd.append(tag);
+      } else if (isReusedNode) {
+        setRowStatus(it, '', '');
+      }
+
+      if (isReusedNode) {
+        delete it.tr.dataset.amexDlUploadApplied;
+        it.tr.dataset.amexDlUploaded = '0';
+        it.tr.dataset.amexDlFailed = '0';
+      }
+
+      if (uploadedIndex) {
+        const uploaded = isUploadedInIndex(uploadedIndex, prefix, it.dateStr);
+        const wasUploaded = it.tr.dataset.amexDlUploaded === '1';
+        it.tr.dataset.amexDlUploaded = uploaded ? '1' : '0';
+        if (uploaded && it.tr.dataset.amexDlUploadApplied !== itemKey) {
+          it.tr.dataset.amexDlUploadApplied = itemKey;
+          const cb = it.dateTd.querySelector(':scope > .amex-dl-cb');
+          if (cb) cb.checked = false;
+          const tag = it.dateTd.querySelector(':scope > .amex-dl-tag');
+          if (tag && (!tag.textContent || tag.classList.contains('is-uploaded'))) {
+            setRowStatus(it, 'uploaded', '已入库', '账单站中已存在');
+          }
+        } else if (!uploaded && wasUploaded) {
+          delete it.tr.dataset.amexDlUploadApplied;
+          const tag = it.dateTd.querySelector(':scope > .amex-dl-tag');
+          if (tag?.classList.contains('is-uploaded')) {
+            setRowStatus(it, '', '');
+            const cb = it.dateTd.querySelector(':scope > .amex-dl-cb');
+            if (cb) cb.checked = true;
+          }
+        }
       }
     }
+    updateCardsButton();
   }
 
   function syncUI() {
@@ -676,13 +1117,16 @@
     const visibleItems = allItems.filter((it) => it.visible);
     const selectedVisible = visibleItems.filter((it) => it.checkbox?.checked);
     const failedItems = allItems.filter((it) => it.tr.dataset.amexDlFailed === '1');
+    const pendingAllCount = uploadedIndex
+      ? allItems.filter((it) => it.tr.dataset.amexDlUploaded !== '1').length
+      : allItems.length;
     const hasCollapsed = getAccordionPanels().some((b) => b.getAttribute('aria-expanded') === 'false');
     const latestLabel = allItems.length > 0 ? `下载最新 (${allItems[0].dateStr})` : '下载最新';
 
     ui.btnSelected.textContent = activeTask === 'selected' ? '停止' : `批量下载 (${selectedVisible.length})`;
     ui.btnAllStatements.textContent = activeTask === 'all'
       ? '停止'
-      : (hasCollapsed ? `展开并下载全部 (${allItems.length})` : `下载全部 (${allItems.length})`);
+      : (hasCollapsed ? `展开并下载全部 (${pendingAllCount})` : `下载全部 (${pendingAllCount})`);
     ui.btnAllStatements.style.display = (activeTask === 'all' || hasCollapsed || allItems.length > visibleItems.length) ? '' : 'none';
     ui.btnLatest.textContent = activeTask === 'latest' ? '停止' : latestLabel;
     ui.btnLatest.title = allItems.length > 0
@@ -704,6 +1148,7 @@
     ui.btnAll.disabled = running || visibleItems.length === 0;
     ui.btnNone.disabled = running || visibleItems.length === 0;
     ui.btnRetry.disabled = running;
+    if (ui.btnCards) ui.btnCards.disabled = running;
     ui.btnRetry.style.display = failedItems.length > 0 ? '' : 'none';
 
     for (const it of allItems) {
@@ -721,6 +1166,8 @@
   }
 
   function mountIfNeeded() {
+    syncQuickShortcut();
+
     if (!isOnStatementsPage()) {
       if (ui && ui.bar.isConnected && !activeTask) {
         ui.bar.remove();
@@ -731,7 +1178,15 @@
     const target = findMountTarget();
     if (!target || !target.parentElement) return;
 
-    if (!ui) buildToolbar();
+    if (!ui) {
+      buildToolbar();
+      updateCardsButton();
+    }
+
+    if (!cardsInitialSyncDone) {
+      cardsInitialSyncDone = true;
+      syncCardsSite();
+    }
 
     if (!ui.bar.isConnected) {
       target.before(ui.bar);
@@ -766,7 +1221,7 @@
     }
   }
 
-  async function runBatchQueue(queue, signal) {
+  async function runBatchQueue(queue, signal, { skipUploaded = 0 } = {}) {
     const prefix = getCardPrefix();
     const alloc = createFilenameAllocator();
     let doneCount = 0;
@@ -813,18 +1268,22 @@
       }
     }
 
+    const skipTag = skipUploaded > 0 ? `，已入库跳过 ${skipUploaded}` : '';
     if (stoppedEarlyReason) {
       ui.statusText.className = 'amex-dl-status is-error';
-      ui.statusText.textContent = `${stoppedEarlyReason}（已保存 ${doneCount}）`;
+      ui.statusText.textContent = `${stoppedEarlyReason}（已保存 ${doneCount}${skipTag}）`;
     } else if (signal.aborted) {
       ui.statusText.className = 'amex-dl-status';
-      ui.statusText.textContent = `已停止（已保存 ${doneCount}/${queue.length}）`;
+      ui.statusText.textContent = `已停止（已保存 ${doneCount}/${queue.length}${skipTag}）`;
     } else if (failCount > 0) {
       ui.statusText.className = 'amex-dl-status is-error';
-      ui.statusText.textContent = `完成 ${doneCount}/${queue.length}，失败 ${failCount}`;
+      ui.statusText.textContent = `完成 ${doneCount}/${queue.length}，失败 ${failCount}${skipTag}`;
+    } else if (doneCount === 0 && skipUploaded > 0) {
+      ui.statusText.className = 'amex-dl-status is-done';
+      ui.statusText.textContent = `无需下载（共 ${skipUploaded} 份均已入库）`;
     } else {
       ui.statusText.className = 'amex-dl-status is-done';
-      ui.statusText.textContent = `全部完成 ${doneCount}/${queue.length}`;
+      ui.statusText.textContent = `全部完成 ${doneCount}/${queue.length}${skipTag}`;
     }
   }
 
@@ -839,13 +1298,30 @@
       ui.statusText.textContent = '展开全部结单分组…';
       await expandCollapsedPanels(signal);
       decorateRows();
-      const queue = readStatementItems();
-      if (queue.length === 0) {
+      const allItems = readStatementItems();
+      if (allItems.length === 0) {
         ui.statusText.className = 'amex-dl-status is-error';
         ui.statusText.textContent = '未找到可下载的月结单';
         return;
       }
-      await runBatchQueue(queue, signal);
+      const prefix = getCardPrefix();
+      let skipUploaded = 0;
+      const queue = [];
+      for (const it of allItems) {
+        if (uploadedIndex && isUploadedInIndex(uploadedIndex, prefix, it.dateStr)) {
+          skipUploaded++;
+          if (it.checkbox) it.checkbox.checked = false;
+          setRowStatus(it, 'uploaded', '已入库', '账单站中已存在');
+          continue;
+        }
+        queue.push(it);
+      }
+      if (queue.length === 0) {
+        ui.statusText.className = 'amex-dl-status is-done';
+        ui.statusText.textContent = `无需下载（共 ${skipUploaded} 份均已入库）`;
+        return;
+      }
+      await runBatchQueue(queue, signal, { skipUploaded });
     });
   }
 
@@ -894,14 +1370,14 @@
     mountTimer = setTimeout(mountIfNeeded, 150);
   }
 
-  const origPushState = history.pushState;
-  history.pushState = function () {
+  const origPushState = pageWin.history.pushState;
+  pageWin.history.pushState = function () {
     const res = origPushState.apply(this, arguments);
     scheduleMount();
     return res;
   };
-  const origReplaceState = history.replaceState;
-  history.replaceState = function () {
+  const origReplaceState = pageWin.history.replaceState;
+  pageWin.history.replaceState = function () {
     const res = origReplaceState.apply(this, arguments);
     scheduleMount();
     return res;
@@ -914,6 +1390,6 @@
     attributes: true,
     attributeFilter: ['aria-expanded'],
   });
-  window.addEventListener('popstate', scheduleMount);
+  pageWin.addEventListener('popstate', scheduleMount);
   scheduleMount();
 })();

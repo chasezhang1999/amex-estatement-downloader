@@ -9,6 +9,10 @@ const {
   createFilenameAllocator,
   isPdfBuffer,
   isStatementDownloadUrl,
+  extractLast4Digits,
+  normalizeCardsSiteUrl,
+  buildUploadedIndex,
+  isUploadedInIndex,
 } = require('./amex-estatement-downloader.user.js');
 
 test('extractDateFromTestId parses ISO date from Amex data-test-id', () => {
@@ -63,4 +67,26 @@ test('isPdfBuffer verifies %PDF- header within leading window', () => {
 test('cleanText and sanitizeFilenamePart sanitize strings', () => {
   assert.equal(cleanText(' 2026\u00a0年 '), '2026 年');
   assert.equal(sanitizeFilenamePart('Amex/Card:1*2?'), 'Amex-Card-1-2');
+});
+
+test('extractLast4Digits and normalizeCardsSiteUrl handle Amex 5-digit suffixes and origins', () => {
+  assert.equal(extractLast4Digits('Amex_12345'), '2345');
+  assert.equal(extractLast4Digits('Explorer Credit Card_92345'), '2345');
+  assert.equal(extractLast4Digits('Amex_Statement'), '');
+  assert.equal(normalizeCardsSiteUrl('cards.example.com/statements'), 'https://cards.example.com');
+  assert.equal(normalizeCardsSiteUrl('javascript:void(0)'), '');
+  assert.equal(normalizeCardsSiteUrl(''), '');
+});
+
+test('buildUploadedIndex and isUploadedInIndex match Amex last-4 digits and ignore tombstones', () => {
+  const index = buildUploadedIndex({
+    a1: { digits: '2345', statementDate: '2026-11-02' },
+    a2: { digits: '92345', statementDate: '2026-10-02' },
+    a3: { digits: '2345', statementDate: '2026-09-02', x: 1 },
+  });
+  assert.equal(index.count, 2);
+  assert.equal(isUploadedInIndex(index, 'Amex_12345', '2026-11-02'), true);
+  assert.equal(isUploadedInIndex(index, 'Amex_12345', '2026-10-15'), true);
+  assert.equal(isUploadedInIndex(index, 'Amex_12345', '2026-09-02'), false);
+  assert.equal(isUploadedInIndex(index, 'Amex_67890', '2026-11-02'), false);
 });
