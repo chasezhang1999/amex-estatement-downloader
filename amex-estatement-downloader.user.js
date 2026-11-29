@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         美国运通电子结单批量下载
 // @namespace    chase.amex-estatement-downloader
-// @version      0.2.0
+// @version      0.2.1
 // @description  在美国运通（American Express）「PDF 月结单」页面批量串行下载 PDF 结单，支持自动展开过往月结单全量下载、一键下载最新结单、登录后直达 PDF 结单页，以及关联个人账单站自动标重只勾选未上传。
 // @license      MIT
 // @match        https://global.americanexpress.com/*
@@ -170,6 +170,7 @@
   function buildUploadedIndex(statementsObj) {
     const exactKeys = new Set();
     const ymKeys = new Set();
+    const digitsSet = new Set();
     let count = 0;
     for (const st of Object.values(statementsObj || {})) {
       if (!st || st.x) continue;
@@ -177,11 +178,12 @@
       const dm = String(st.statementDate || '').match(/(20\d{2}-\d{2})(?:-(\d{2}))?/);
       if (!digits || !dm) continue;
       const ym = dm[1];
+      digitsSet.add(digits);
       ymKeys.add(`${digits}|${ym}`);
       if (dm[2]) exactKeys.add(`${digits}|${ym}-${dm[2]}`);
       count++;
     }
-    return { exactKeys, ymKeys, count };
+    return { exactKeys, ymKeys, digitsSet, count };
   }
 
   function isUploadedInIndex(index, cardLabel, dateStr) {
@@ -837,7 +839,7 @@
     } else if (cardsSyncState === 'auth') {
       ui.btnCards.textContent = '账单站未登录';
       ui.btnCards.classList.add('is-warn');
-      ui.btnCards.title = `点击打开 ${siteUrl} 登录后再回来点同步（按住 Option/Alt 点击修改地址）`;
+      ui.btnCards.title = `点击重试同步；如仍未登录将打开 ${siteUrl}（按住 Option/Alt 点击修改地址）`;
     } else if (cardsSyncState === 'error') {
       ui.btnCards.textContent = '账单站重试';
       ui.btnCards.classList.add('is-warn');
@@ -849,13 +851,13 @@
     }
   }
 
-  async function syncCardsSite() {
+  async function syncCardsSite({ manual = false, openOnAuth = false } = {}) {
     const siteUrl = normalizeCardsSiteUrl(gmGet(GM_CARDS_SITE_URL, ''));
     if (!siteUrl) {
       uploadedIndex = null;
       cardsSyncState = 'idle';
       updateCardsButton();
-      return;
+      return { ok: false, reason: 'unconfigured' };
     }
     cardsSyncState = 'syncing';
     updateCardsButton();
@@ -868,15 +870,43 @@
       }
       decorateRows();
       syncUI();
-    } else if (res.authRequired) {
+      if (manual && ui && !activeTask) {
+        const digits = extractLast4Digits(getCardPrefix());
+        const matched = readStatementItems().filter((it) => it.tr.dataset.amexDlUploaded === '1').length;
+        ui.statusText.className = 'amex-dl-status is-done';
+        if (matched > 0) {
+          ui.statusText.textContent = `已同步（站内 ${res.index.count} 份）：本页命中 ${matched} 份已入库`;
+        } else if (digits && res.index.digitsSet.has(digits)) {
+          ui.statusText.textContent = `已同步（站内 ${res.index.count} 份）：本页暂无已入库结单`;
+        } else {
+          ui.statusText.textContent = `已同步（站内 ${res.index.count} 份）：当前卡片不在账单站中`;
+        }
+      }
+      return res;
+    }
+    if (res.authRequired) {
       uploadedIndex = null;
       cardsSyncState = 'auth';
       updateCardsButton();
-    } else {
-      uploadedIndex = null;
-      cardsSyncState = 'error';
-      updateCardsButton();
+      if (openOnAuth) {
+        pageWin.open(`${siteUrl}/`, '_blank');
+      }
+      if (manual && ui && !activeTask) {
+        ui.statusText.className = 'amex-dl-status is-error';
+        ui.statusText.textContent = openOnAuth
+          ? '账单站未登录，已打开登录页，登录后回来再点一次'
+          : '账单站未登录，点按钮打开登录页';
+      }
+      return res;
     }
+    uploadedIndex = null;
+    cardsSyncState = 'error';
+    updateCardsButton();
+    if (manual && ui && !activeTask) {
+      ui.statusText.className = 'amex-dl-status is-error';
+      ui.statusText.textContent = `账单站同步失败：${res.reason || '未知错误'}`;
+    }
+    return res;
   }
 
   function promptConfigureCardsSite() {
@@ -907,7 +937,7 @@
       syncUI();
       return;
     }
-    syncCardsSite();
+    syncCardsSite({ manual: true });
   }
 
   if (typeof GM_registerMenuCommand === 'function') {
@@ -1010,10 +1040,10 @@
         return;
       }
       if (cardsSyncState === 'auth') {
-        pageWin.open(`${siteUrl}/`, '_blank');
+        syncCardsSite({ manual: true, openOnAuth: true });
         return;
       }
-      syncCardsSite();
+      syncCardsSite({ manual: true });
     });
 
     btnAll.addEventListener('click', () => {

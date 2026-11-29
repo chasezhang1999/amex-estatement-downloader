@@ -85,6 +85,7 @@ test('buildUploadedIndex and isUploadedInIndex match Amex last-4 digits and igno
     a3: { digits: '2345', statementDate: '2026-09-02', x: 1 },
   });
   assert.equal(index.count, 2);
+  assert.equal(index.digitsSet.has('2345'), true);
   assert.equal(isUploadedInIndex(index, 'Amex_12345', '2026-11-02'), true);
   assert.equal(isUploadedInIndex(index, 'Amex_12345', '2026-10-15'), true);
   assert.equal(isUploadedInIndex(index, 'Amex_12345', '2026-09-02'), false);
