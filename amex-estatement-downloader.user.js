@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         美国运通电子结单批量下载
 // @namespace    chase.amex-estatement-downloader
-// @version      0.1.0
+// @version      0.1.1
 // @description  在美国运通（American Express）「PDF 月结单」页面批量串行下载 PDF 结单，支持自动展开过往月结单全量下载、一键下载最新结单，并按卡片与日期自动命名。
 // @license      MIT
 // @match        https://global.americanexpress.com/*
@@ -216,15 +216,71 @@
     setTimeout(() => URL.revokeObjectURL(url), REVOKE_DELAY_MS);
   }
 
+  function findFormatModal() {
+    const dialogs = [...document.querySelectorAll('[role="dialog"], [aria-modal="true"], dialog[open]')].filter(
+      (el) => el.offsetParent !== null
+    );
+    for (const dlg of dialogs) {
+      if (dlg.querySelector('input[type="radio"]') || /PDF|CSV|Excel/i.test(dlg.textContent)) {
+        return dlg;
+      }
+    }
+    // Fallback if modal portal does not set role="dialog".
+    const radios = [...document.querySelectorAll('input[type="radio"]')].filter((r) => r.offsetParent !== null);
+    for (const radio of radios) {
+      const box = radio.closest('[class*="modal" i], [class*="dialog" i], form') || radio.parentElement?.parentElement?.parentElement;
+      if (box && /PDF/i.test(box.textContent) && /CSV|Excel/i.test(box.textContent)) {
+        return box;
+      }
+    }
+    return null;
+  }
+
+  function clickModalPdfDownload(dialog) {
+    // Ensure PDF radio option is selected.
+    const radios = [...dialog.querySelectorAll('input[type="radio"]')].filter((r) => r.offsetParent !== null);
+    const pdfRadio = radios.find((r) => {
+      const label = r.closest('label') || (r.id && dialog.querySelector(`label[for="${CSS.escape(r.id)}"]`)) || r.parentElement;
+      return /PDF/i.test(label?.textContent || '') || /pdf/i.test(r.value || '');
+    }) || radios[0];
+    if (pdfRadio && !pdfRadio.checked) {
+      pdfRadio.click();
+    }
+
+    const buttons = [...dialog.querySelectorAll('button')].filter(
+      (b) => b.offsetParent !== null && !b.disabled
+    );
+    const confirmBtn = buttons.find((b) => /^(下載|下载|Download)$/i.test(cleanText(b.textContent)))
+      || buttons.find((b) => /(下載|下载|Download)/i.test(cleanText(b.textContent)) && !/(取消|Cancel|關閉|关闭|Close)/i.test(cleanText(b.textContent)));
+
+    if (!confirmBtn) return false;
+    confirmBtn.click();
+    return true;
+  }
+
+  function closeFormatModalIfOpen() {
+    const dialog = findFormatModal();
+    if (!dialog) return;
+    const buttons = [...dialog.querySelectorAll('button')].filter((b) => b.offsetParent !== null);
+    const closeBtn = buttons.find((b) =>
+      /^(取消|Cancel|關閉|关闭|Close)$/i.test(cleanText(b.textContent)) ||
+      /close|取消|關閉/i.test(b.getAttribute('aria-label') || '')
+    );
+    if (closeBtn) closeBtn.click();
+  }
+
   function captureDownloadUrl(buttonEl, signal) {
     if (signal?.aborted) return Promise.reject(new DOMException('Aborted', 'AbortError'));
 
     return new Promise((resolve, reject) => {
       let settled = false;
+      let modalClicked = false;
+
       const finish = (err, val) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        clearInterval(modalPoll);
         signal?.removeEventListener('abort', onAbort);
         if (runtime.activeCapture === capture) {
           runtime.activeCapture = null;
@@ -238,6 +294,15 @@
       };
       const onAbort = () => finish(new DOMException('Aborted', 'AbortError'));
       const timer = setTimeout(() => finish(new Error('未捕获到下载链接')), CAPTURE_TIMEOUT_MS);
+
+      // Watch for Amex's format-picker modal (PDF / CSV / Excel) and auto-confirm PDF download.
+      const modalPoll = setInterval(() => {
+        if (settled || modalClicked) return;
+        const dialog = findFormatModal();
+        if (dialog && clickModalPdfDownload(dialog)) {
+          modalClicked = true;
+        }
+      }, 90);
 
       signal?.addEventListener('abort', onAbort, { once: true });
       runtime.activeCapture = capture;
@@ -288,6 +353,7 @@
     }
 
     triggerBlobDownload(buffer, filename);
+    setTimeout(closeFormatModalIfOpen, 150);
     return { fallback: false };
   }
 
@@ -617,7 +683,7 @@
     ui.btnAllStatements.textContent = activeTask === 'all'
       ? '停止'
       : (hasCollapsed ? `展开并下载全部 (${allItems.length})` : `下载全部 (${allItems.length})`);
-    ui.btnAllStatements.style.display = (hasCollapsed || allItems.length > visibleItems.length) ? '' : 'none';
+    ui.btnAllStatements.style.display = (activeTask === 'all' || hasCollapsed || allItems.length > visibleItems.length) ? '' : 'none';
     ui.btnLatest.textContent = activeTask === 'latest' ? '停止' : latestLabel;
     ui.btnLatest.title = allItems.length > 0
       ? `一键下载最新 1 份：${allItems[0].tr.dataset.amexDlFilename || ''}`
